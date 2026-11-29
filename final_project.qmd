@@ -1,0 +1,333 @@
+---
+title: "Visitor Arrivals Across the Hawaiian Islands: Seasonality and the 2023 Maui Wildfire"
+author: "Easton Wright"
+date: "2026-11-17"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 1. Research question
+
+How do monthly visitor arrivals to Hawaiʻi vary by island (Oʻahu, Maui, Kauaʻi, Hawaiʻi Island) and by month from January 2015 through December 2024, and how much did the August 2023 Maui wildfire change Maui's arrivals relative to what the other islands' seasonal patterns would predict?
+
+**In plain language:** Tourism is a major part of Hawaiʻi’s economy, and the 2023 Maui wildfire sharply reduced visitors to Maui. This project measures how much Maui’s arrivals changed compared with normal seasonal patterns, which helps show the size of the economic impact and how recovery is going.
+
+## 2. Data
+
+### Source
+
+Hawaiʻi Tourism Authority / DBEDT monthly visitor statistics, island-level data. Final monthly data for 2025 and earlier are downloaded from the Tourism Data Warehouse.
+
+- Monthly statistics page: <https://dbedt.hawaii.gov/economic/tourism/monthly-statistics/>
+- Tourism Data Warehouse: <https://data.uhero.hawaii.edu/dvw/#/>
+
+Check totals against the HTA Annual Visitor Research Reports: <https://hta.hawaii.gov/research/annual-visitor-research-reports/>
+
+Downloaded on November 24, 2026 from the Tourism Data Warehouse (Visitor Trends). Settings: Visitor arrivals, Air total, Oahu, Kauai, Maui Island, and Hawaii Island, monthly, January 2015 to December 2024. March 2020 through December 2021 are excluded from model fitting because pandemic travel restrictions reduced arrivals to near zero (for example, Oʻahu fell from about 468,000 in February 2020 to about 3,600 in April 2020). This leaves 392 of the 480 island-months.
+
+### Variables
+
+| Variable | Description |
+|----|----|
+| `date` | First day of the month (January 2015 – December 2024) |
+| `island` | Oahu, Maui Island, Kauai, or Hawaii Island (names as they appear in the Tourism Data Warehouse) |
+| `month` | Month of year (1–12), used for seasonality |
+| `arrivals` | Visitor arrivals by air ("Air total" market) to that island in that month (the outcome, a count; excludes cruise ship visitors) |
+| `post_fire` | 1 for August 2023 onward, otherwise 0 |
+| `maui` | 1 if the island is Maui, otherwise 0 |
+
+### Loading and cleaning
+
+The data were downloaded from the Tourism Data Warehouse as an Excel file (Visitor arrivals, Air total, Oahu, Kauai, Maui Island, and Hawaii Island, monthly, January 2015 to December 2024). The file has one row per island and one column per month, so the code below reads it and reshapes it to one row per island per month.
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(readxl)
+
+# The sheet has a title in row 1, column names in row 2, four island rows,
+# and a footnote at the bottom, so skip the title and read only the 4 data rows
+arrivals_raw <- read_excel("Datahawaii_visitor_arrivals.xlsx", skip = 1, n_max = 4)
+
+glimpse(arrivals_raw)
+```
+
+```{r}
+arrivals <- arrivals_raw |>
+  # the download is wide (one column per month like "2015-01"),
+  # so make it long: one row per island per month
+  pivot_longer(cols = matches("^\\d{4}-\\d{2}$"),
+               names_to = "month_label",
+               values_to = "arrivals",
+               values_transform = list(arrivals = as.character)) |>
+  transmute(
+    island   = factor(Destination),
+    date     = ym(month_label),
+    arrivals = parse_number(arrivals)   # removes commas like "405,600"
+  ) |>
+  # keep the study window
+  filter(date >= as.Date("2015-01-01"),
+         date <= as.Date("2024-12-01")) |>
+  mutate(
+    month     = factor(month(date)),
+    post_fire = if_else(date >= as.Date("2023-08-01"), 1, 0),
+    maui      = if_else(island == "Maui Island", 1, 0)
+  )
+
+nrow(arrivals)   # 480 rows: 4 islands x 120 months
+
+# Months with pandemic travel restrictions are excluded from model fitting
+arrivals_model <- arrivals |>
+  filter(!(date >= as.Date("2020-03-01") & date <= as.Date("2021-12-01")))
+
+nrow(arrivals_model)   # 392 rows: 480 minus 88 pandemic rows (22 months x 4 islands)
+```
+
+The Excel file had a title row at the top and a footnote at the bottom, which I skipped when reading it. It was in wide format (one column per month), so I reshaped it to one row per island per month. There were no missing values. I used Maui Island instead of Maui County, because the county also includes Molokaʻi and Lānaʻi, and I used “Air total” arrivals, so cruise ship visitors are not included.
+
+### Exploratory plot
+
+```{r}
+#| label: eda-plot
+ggplot(arrivals, aes(date, arrivals, color = island)) +
+  geom_line() +
+  geom_vline(xintercept = as.Date("2023-08-01"), linetype = "dashed") +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Monthly visitor arrivals by island, 2015–2024",
+       x = "Month", y = "Visitor arrivals", color = "Island",
+       caption = "Dashed line: August 2023 Maui wildfire. Source: HTA / DBEDT") +
+  theme_minimal()
+```
+
+The plot shows a clear seasonal pattern that repeats each year and is similar across all four islands, with arrivals peaking around mid-year and again near the end of the year. Oʻahu has the most visitors by a wide margin, followed by Maui, while Hawaiʻi Island and Kauaʻi are lower and close together. In spring 2020, arrivals on every island collapse to nearly zero during COVID-19, and they recover gradually through 2021 and 2022. After the August 2023 wildfire, marked by the dashed line, Maui’s arrivals drop sharply and then recover only partially, staying below Maui’s earlier peaks through 2024. The other islands do not show a similar break at that point. Because Hawaiʻi Island and Kauaʻi are small on this scale, any changes for them are hard to see by eye, which is one reason I use a model to measure them.
+
+## 3. Model
+
+### Why this model
+
+- **Count outcome:** arrivals are counts, so I use a negative binomial regression with a log link. It allows for overdispersion.
+- **Hierarchical structure:** the four islands follow similar seasonal patterns but are not identical, so island and island-by-month effects are partially pooled.
+- **Wildfire effect:** `post_fire` applies to every island, and `post_fire:maui` is the extra change for Maui.
+- Bayesian models have been used to forecast tourist arrivals (Andrews & Kimpton, 2023), and Bayesian estimation has been used for seasonal tourism counts (Yan, Yan & Sun, 2025).
+
+### Model structure
+
+$$
+\text{arrivals}_{i,t} \sim \text{NegBin}(\mu_{i,t}, \phi), \qquad
+\log(\mu_{i,t}) = \beta_0 + \beta_1 \text{post\_fire}_t + \beta_2 \text{post\_fire}_t \times \text{maui}_i + u_{\text{island}[i]} + v_{\text{month}[t]} + w_{\text{island}[i],\text{month}[t]}
+$$
+
+### Priors
+
+I used weakly informative priors, meaning they rule out implausible values without pushing the estimates toward a particular answer.
+
+- **Intercept:** `normal(11.5, 2)`. Monthly arrivals per island are in the tens to hundreds of thousands, so the log of arrivals is roughly 10–13.
+
+- **Coefficients:** `normal(0, 1)` in the hierarchical model and `normal(0, 2)` in the other models. On the log scale, an effect of ±2 would mean arrivals changing by more than seven times, which is very unlikely for a wildfire or seasonal effect. I used the wider prior when island is an ordinary coefficient, because the islands differ a lot in size (Oʻahu has about three times as many visitors as Hawaiʻi Island), and a tighter prior would shrink those real differences.
+
+- **Dispersion:** `exponential(1)`. A weakly informative prior on the overdispersion parameter that favors modest overdispersion but allows larger values if the data call for them.
+
+### Fitting the model
+
+```{r}
+library(rstanarm)
+
+model_hier <- stan_glmer.nb(
+  arrivals ~ post_fire + post_fire:maui +
+    (1 | island) + (1 | month) + (1 | island:month),
+  data = arrivals_model,
+  prior_intercept = normal(11.5, 2),
+  prior = normal(0, 1),
+  prior_aux = exponential(1),
+  chains = 4, iter = 2000, seed = 400
+)
+
+model_fixed <- stan_glmer.nb(
+  arrivals ~ island + post_fire + post_fire:maui +
+    (1 | month) + (1 | island:month),
+  data = arrivals_model,
+  prior_intercept = normal(11.5, 2),
+  prior = normal(0, 2),
+  prior_aux = exponential(1),
+  chains = 4, iter = 2000, seed = 400
+)
+```
+
+### Checking the model
+
+```{r}
+# Convergence: Rhat should be close to 1 and trace plots should look like fuzzy caterpillars
+summary(model_hier)
+plot(model_hier, "trace", pars = c("post_fire", "post_fire:maui"))
+
+# Posterior predictive check: simulated data should resemble the real data
+pp_check(model_hier)
+pp_check(model_fixed)
+```
+
+The chains converged for the hierarchical model: the largest Rhat across all parameters was 1.004, the smallest effective sample size was 900, and the trace plots for post_fire and post_fire:maui show well-mixed, overlapping chains.
+
+The posterior predictive checks for both models look good. The observed arrivals have two humps, a large one for the smaller islands (roughly 100,000 to 250,000 visitors) and a smaller one near 450,000 for Oʻahu, and the simulated data from both models reproduce this shape closely. Both models slightly underpredict the height of the Oʻahu hump and overpredict the dip between the humps, a small remaining misfit that does not change the overall picture. An earlier version of the model that kept the pandemic months and used a single COVID indicator fit much worse, which is why those months are excluded.
+
+### Comparison with simpler models (LOO)
+
+I compared the hierarchical model with a fixed-effect-island version, a complete-pooling model (no island or month grouping), and a no-pooling model (island and month as ordinary predictors), using leave-one-out cross-validation.
+
+```{r}
+# Complete pooling: no island or month grouping at all
+model_complete <- stan_glm.nb(
+  arrivals ~ post_fire + post_fire:maui,
+  data = arrivals_model,
+  prior_intercept = normal(11.5, 2),
+  prior = normal(0, 2),
+  prior_aux = exponential(1),
+  chains = 4, iter = 2000, seed = 400
+)
+
+# No pooling: island and month (and their interaction) as ordinary predictors
+model_nopool <- stan_glm.nb(
+  arrivals ~ island * month + post_fire + post_fire:maui,
+  data = arrivals_model,
+  prior_intercept = normal(11.5, 2),
+  prior = normal(0, 2),
+  prior_aux = exponential(1),
+  chains = 4, iter = 2000, seed = 400
+)
+
+# Compare all four with leave-one-out cross-validation
+loo_hier     <- loo(model_hier)
+loo_fixed    <- loo(model_fixed)
+loo_complete <- loo(model_complete)
+loo_nopool   <- loo(model_nopool)
+
+loo_compare(loo_hier, loo_fixed, loo_complete, loo_nopool)
+```
+
+The two partially pooled models fit best and were nearly indistinguishable in predictive accuracy: the hierarchical model’s expected log predictive density was only 0.2 lower than the fixed-island model’s (standard error 0.1). The no-pooling model was clearly worse (14.0 lower, standard error 3.7), and the complete-pooling model was far worse (707.2 lower, standard error 17.7). This shows that islands and months differ in ways that matter, and that partially pooling the month effects improves predictions. Because both of the top models also pass the posterior predictive check, I use the hierarchical model for the main wildfire results.
+
+## 4. Results
+
+### Seasonal patterns by island
+
+After excluding the pandemic months, the model shows a strong seasonal pattern that is nearly identical across the four islands. Arrivals peak in July on every island, about 17–18% above an average month, with a second high in December (about 9–10% above average) and smaller bumps in March and June. The lowest month is September on every island, about 13–14% below average, with February, October, and November also below average. The credible bands for the islands overlap almost completely, so the model finds little evidence that the islands’ seasonal shapes differ.
+
+```{r}
+# Grid of every island x month, under "normal" conditions (no wildfire)
+grid <- expand_grid(
+  island = levels(arrivals$island),
+  month  = levels(arrivals$month)
+) |>
+  mutate(
+    island    = factor(island, levels = levels(arrivals$island)),
+    month     = factor(month,  levels = levels(arrivals$month)),
+    post_fire = 0,
+    maui      = if_else(island == "Maui Island", 1, 0)
+  )
+
+# Posterior draws of expected arrivals for each island-month
+pred <- posterior_epred(model_fixed, newdata = grid)
+
+# Seasonal index: each month divided by that island's average month
+# (1 = an average month, 1.2 = 20% above average)
+idx <- pred
+for (isl in levels(grid$island)) {
+  cols <- which(grid$island == isl)
+  idx[, cols] <- pred[, cols] / rowMeans(pred[, cols])
+}
+
+season <- grid |>
+  mutate(
+    month_num = as.integer(as.character(month)),
+    lower     = apply(idx, 2, quantile, 0.025),
+    median    = apply(idx, 2, quantile, 0.5),
+    upper     = apply(idx, 2, quantile, 0.975)
+  )
+
+ggplot(season, aes(month_num, median, color = island, fill = island)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(title = "Estimated seasonal pattern by island",
+       x = "Month", y = "Seasonal index (1 = average month)",
+       color = "Island", fill = "Island",
+       caption = "Lines: posterior medians. Bands: 95% credible intervals. Pandemic months excluded.") +
+  theme_minimal()
+
+# Peak and low month for each island
+season |>
+  group_by(island) |>
+  summarize(peak_month = month.abb[month_num[which.max(median)]],
+            peak_index = round(max(median), 2),
+            low_month  = month.abb[month_num[which.min(median)]],
+            low_index  = round(min(median), 2))
+```
+
+### The Maui wildfire effect
+
+Below, I summarize the posterior for the wildfire effect as percent changes.
+
+```{r}
+#| label: wildfire-effect
+draws <- as.data.frame(model_hier)
+
+# Percent change for Maui after the fire: all islands' post_fire effect plus the extra Maui effect
+maui_effect <- exp(draws$post_fire + draws[["post_fire:maui"]]) - 1
+
+quantile(maui_effect, c(0.025, 0.5, 0.975))
+mean(maui_effect < 0)   # posterior probability that Maui's arrivals fell
+
+# Maui-specific effect relative to the other islands
+quantile(exp(draws[["post_fire:maui"]]) - 1, c(0.025, 0.5, 0.975))
+
+# Change for the other islands after the fire (possible spillover)
+quantile(exp(draws$post_fire) - 1, c(0.025, 0.5, 0.975))
+```
+
+After the August 2023 wildfire, Maui’s arrivals were about 23% lower than expected (95% credible interval: 28% to 18% lower), and essentially all of the posterior probability is on a decline. Relative to the other islands, Maui’s change was about 27% lower (95% credible interval: 32% to 22% lower), so the drop is specific to Maui and not a statewide pattern.
+
+For the other islands, the estimated change after the fire was about 6% higher (95% credible interval: 2% to 9% higher). One possible explanation is that some visitors who would have gone to Maui chose other islands. However, I cannot separate that from other changes common to all islands after August 2023, such as a continuing recovery from COVID-19 or longer-term growth, because the model has no trend term. I therefore treat the Maui-specific effect as the main result and the other-islands effect as suggestive only.
+
+UHERO reported a sharp plunge in Maui’s arrivals right after the fire (Maui Now, 2023). My estimate averages the whole period from August 2023 through December 2024, so it is smaller than that early drop, and it fits the continuing recovery that UHERO describes (Maui Now, 2026).
+
+### Conclusion
+
+Monthly arrivals to the four main islands follow a strong seasonal pattern that is nearly the same on every island, with a peak in July, a second high in December, and a low in September. After the August 2023 wildfire, Maui’s arrivals were about 23% lower than expected (95% credible interval: 28% to 18% lower), which is about 27% lower than the other islands’ pattern would predict. The other islands showed a small increase of about 6%, which I treat as suggestive only, since the model has no trend term. These results are limited by the single post-fire indicator, the exclusion of the pandemic months, and the shrinkage of island-specific seasonal differences, and the next step would be to estimate how the effect on Maui changes over time.
+
+## 5. Limitations and next steps
+
+**Limitations**:
+
+- Island arrivals count a visitor on each island they visited, so the four islands do not sum to the statewide total.
+- The post-fire indicator is confounded with anything else that changed after August 2023 (for example, shifts in international markets or airfare).
+- A single post-fire indicator averages the deep early drop and the later partial recovery.
+- The model has no trend term, so changes common to all islands after August 2023 (such as continuing recovery) are absorbed into the post-fire effect for the other islands.
+- March 2020 through December 2021 are excluded because arrivals collapsed to near zero, so the model says nothing about that period, and the seasonal pattern is estimated only from the other years.
+- With only four islands, the between-island variance is hard to estimate.
+- The model’s partial pooling shrinks island-specific seasonal differences toward the shared pattern. The raw data suggest some modest differences (for example, Hawaiʻi Island’s September dip is deeper than Oʻahu’s), so the near-identical seasonal curves partly reflect this shrinkage.
+- The data cover arrivals by air only, so cruise ship visitors are not included.
+
+**Next steps**
+
+- Use separate indicators for the first few months after the fire and for 2024, to show how Maui’s arrivals recovered.
+
+- Add a time trend or year effects so that changes common to all islands are separated from the Maui-specific effect.
+
+- Extend the data through 2025 using the newer annual report.
+
+- Add predictors such as air seat capacity or hotel occupancy.
+
+## 6. Sources
+
+1.  Andrews & Kimpton (2023), "Econometric Forecasting of Tourist Arrivals Using Bayesian Structural Time-Series," *Economic Papers*. <https://ideas.repec.org/a/bla/econpa/v42y2023i2p200-211.html>
+2.  Yan, H., Yan, X., & Sun, L. (2025), "Generalised linear regression GARMA model adopted in Denmark's tourism industry," *PLOS One*, 20(8). <https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12373212/>
+3.  Maui Now (Sept. 22, 2023), UHERO's post-wildfire forecast. <https://mauinow.com/2023/09/22/uhero-wildfires-deliver-heavy-blow-to-maui-economy-rebuilding-challenges-detailed/>
+4.  Maui Now (May 15, 2026), UHERO's second-quarter forecast. <https://mauinow.com/2026/05/15/maui-fire-survivors-to-see-settlement-money-but-not-better-off-economist-says/>
+5.  HTA/DBEDT Annual Visitor Research Reports. <https://hta.hawaii.gov/research/annual-visitor-research-reports/>
+6.  Data: HTA / DBEDT monthly visitor statistics and Tourism Data Warehouse. <https://dbedt.hawaii.gov/economic/tourism/monthly-statistics/> and <https://data.uhero.hawaii.edu/dvw/#/>
